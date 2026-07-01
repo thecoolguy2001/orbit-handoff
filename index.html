@@ -1,0 +1,124 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>HANDOFF — throw it to your other screen</title>
+<style>
+  *{ margin:0; padding:0; box-sizing:border-box; }
+  html,body{ height:100%; overflow:hidden; background:#06070d; touch-action:none; }
+  body{ font-family:'Inter',-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif; color:#eef1f7; user-select:none; }
+  #c{ display:block; position:fixed; inset:0; }
+  .panel{ position:fixed; inset:0; display:flex; align-items:center; justify-content:center; flex-direction:column;
+    text-align:center; padding:26px; z-index:10; background:radial-gradient(ellipse 80% 60% at 50% 30%,#12141f,#06070d 70%); }
+  .panel.hide{ display:none; }
+  h1{ font-size:14px; letter-spacing:6px; text-transform:uppercase; color:#8a93a8; }
+  h2{ font-size:22px; margin-top:16px; font-weight:800; }
+  p{ color:#8a93a8; font-size:14px; margin-top:12px; line-height:1.6; max-width:360px; }
+  #qr{ margin:26px auto 10px; background:#fff; padding:14px; border-radius:16px; width:max-content; }
+  .status{ font-size:12px; color:#6aa0ff; letter-spacing:1px; margin-top:14px; text-transform:uppercase; }
+  .hint{ position:fixed; bottom:20px; left:50%; transform:translateX(-50%); z-index:5; font-size:12px; color:#8a93a8; letter-spacing:1px; text-align:center; width:90%; }
+  .hint.hide{ display:none; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div class="hint hide" id="hint">Grab the orb and fling it off any edge — it lands on your other screen.</div>
+
+<div class="panel" id="host">
+  <h1>Handoff</h1>
+  <h2>Scan with your phone</h2>
+  <p>Scan this on your phone, then <b>fling the glowing orb off the edge</b> of one screen and watch it fly onto the other, carrying its momentum.</p>
+  <div id="qr"></div>
+  <div class="status" id="hstat">waiting for your other device…</div>
+</div>
+<script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.js"></script>
+<script>
+const params=new URLSearchParams(location.search);
+const hostId=params.get('host');
+if(hostId) connectAsGuest(hostId); else startHost();
+
+function startHost(){
+  const id='hand-'+Math.random().toString(36).slice(2,8);
+  const peer=new Peer(id);
+  peer.on('open',()=>{ const url=location.origin+location.pathname+'?host='+id;
+    const qr=qrcode(0,'M'); qr.addData(url); qr.make(); document.getElementById('qr').innerHTML=qr.createImgTag(6,8); });
+  peer.on('connection',conn=>{ conn.on('open',()=>{ begin(conn, true); }); });
+  peer.on('error',e=>{ document.getElementById('hstat').textContent='error: '+e.type; });
+}
+function connectAsGuest(hostId){
+  document.getElementById('host').classList.add('hide');
+  const peer=new Peer();
+  peer.on('open',()=>{ const conn=peer.connect(hostId); conn.on('open',()=>begin(conn,false)); });
+}
+
+function begin(conn, hasBallStart){
+  document.getElementById('host').classList.add('hide');
+  document.getElementById('hint').classList.remove('hide');
+  const cv=document.getElementById('c'), ctx=cv.getContext('2d');
+  let W,H,DPR;
+  function resize(){ DPR=Math.min(devicePixelRatio||1,2); W=innerWidth;H=innerHeight; cv.width=W*DPR;cv.height=H*DPR;
+    cv.style.width=W+'px';cv.style.height=H+'px'; ctx.setTransform(DPR,0,0,DPR,0,0); }
+  addEventListener('resize',resize); resize();
+
+  let ball=null; const R=26;
+  const trail=[];
+  if(hasBallStart) ball={x:W/2,y:H/2,vx:0,vy:0};
+
+  // ---- pointer drag & fling ----
+  let dragging=false, last=null, lastT=0, vel={x:0,y:0};
+  function pt(e){ const t=e.touches?e.touches[0]:e; return {x:t.clientX,y:t.clientY}; }
+  cv.addEventListener('pointerdown',e=>{ if(!ball)return; const p=pt(e);
+    if(Math.hypot(p.x-ball.x,p.y-ball.y)<R*2.2){ dragging=true; last=p; lastT=performance.now(); ball.vx=ball.vy=0; } });
+  cv.addEventListener('pointermove',e=>{ if(!dragging)return; const p=pt(e); const now=performance.now(); const dt=Math.max(1,now-lastT);
+    vel={x:(p.x-last.x)/dt*16,y:(p.y-last.y)/dt*16}; ball.x=p.x; ball.y=p.y; last=p; lastT=now; });
+  addEventListener('pointerup',()=>{ if(!dragging)return; dragging=false; if(ball){ ball.vx=vel.x; ball.vy=vel.y; } });
+
+  conn.on('data',d=>{ if(d&&d.t==='catch'){
+    // enters from the opposite edge, keeping perpendicular fraction & momentum
+    let x,y,vx=d.vx,vy=d.vy;
+    if(d.edge==='right'){ x=R; y=d.frac*H; vx=Math.abs(vx)||6; }
+    else if(d.edge==='left'){ x=W-R; y=d.frac*H; vx=-(Math.abs(vx)||6); }
+    else if(d.edge==='bottom'){ x=d.frac*W; y=R; vy=Math.abs(vy)||6; }
+    else { x=d.frac*W; y=H-R; vy=-(Math.abs(vy)||6); }
+    ball={x,y,vx,vy};
+  }});
+
+  function throwOff(edge, frac, vx, vy){
+    conn.send({t:'catch', edge, frac, vx, vy});
+    ball=null; trail.length=0;
+  }
+
+  function loop(){
+    requestAnimationFrame(loop);
+    ctx.fillStyle='#06070d'; ctx.fillRect(0,0,W,H);
+    // edge glow to invite throwing
+    ctx.strokeStyle='rgba(106,160,255,.12)'; ctx.lineWidth=3; ctx.strokeRect(4,4,W-8,H-8);
+
+    if(ball){
+      if(!dragging){ ball.x+=ball.vx; ball.y+=ball.vy; ball.vx*=0.995; ball.vy*=0.995; }
+      // wall bounce on the two side-ish edges is off — any edge exit hands off
+      if(ball.x< -R){ throwOff('left', Math.max(0,Math.min(1,ball.y/H)), ball.vx, ball.vy); }
+      else if(ball.x> W+R){ throwOff('right', Math.max(0,Math.min(1,ball.y/H)), ball.vx, ball.vy); }
+      else if(ball.y< -R){ throwOff('top', Math.max(0,Math.min(1,ball.x/W)), ball.vx, ball.vy); }
+      else if(ball.y> H+R){ throwOff('bottom', Math.max(0,Math.min(1,ball.x/W)), ball.vx, ball.vy); }
+    }
+    if(ball){
+      trail.push({x:ball.x,y:ball.y}); if(trail.length>14) trail.shift();
+      trail.forEach((tp,i)=>{ const a=i/trail.length; ctx.fillStyle='rgba(143,208,255,'+(a*0.3)+')';
+        ctx.beginPath(); ctx.arc(tp.x,tp.y,R*a,0,7); ctx.fill(); });
+      const g=ctx.createRadialGradient(ball.x,ball.y,0,ball.x,ball.y,R*2.6);
+      g.addColorStop(0,'#bfe3ff'); g.addColorStop(0.5,'#6aa0ff'); g.addColorStop(1,'rgba(106,160,255,0)');
+      ctx.fillStyle=g; ctx.beginPath(); ctx.arc(ball.x,ball.y,R*2.6,0,7); ctx.fill();
+      ctx.fillStyle='#f2f8ff'; ctx.beginPath(); ctx.arc(ball.x,ball.y,R,0,7); ctx.fill();
+    } else {
+      ctx.fillStyle='#3a4257'; ctx.font='600 15px Inter,sans-serif'; ctx.textAlign='center';
+      ctx.fillText('…it\'s on your other screen', W/2, H/2);
+    }
+  }
+  loop();
+}
+</script>
+</body>
+</html>
